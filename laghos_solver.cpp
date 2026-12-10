@@ -1039,6 +1039,212 @@ double FNorm(const T * __restrict__ data)
    return s*sqrt(n2);
 }
 
+/// Same arithmetic as mfem::kernels::CalcEigenvalues<3>, but returns only the
+/// smallest eigenvalue lambda[0] and its eigenvector (vec[0..2]), selected by
+/// value instead of through runtime-chosen pointers into vec[9] (which forces
+/// the 9-entry array into scratch memory). Results are bitwise identical to
+/// lambda[0] and vec[0..2] of CalcEigenvalues<3>.
+MFEM_HOST_DEVICE inline
+void CalcEigenvalues3Min(const double *data, double &lambda0, double *vec0)
+{
+   double lambda[3];
+   double d11 = data[0];
+   double d12 = data[3]; // use the upper triangular entries
+   double d22 = data[4];
+   double d13 = data[6];
+   double d23 = data[7];
+   double d33 = data[8];
+
+   double mult;
+   {
+      double d_max = fabs(d11);
+      if (d_max < fabs(d22)) { d_max = fabs(d22); }
+      if (d_max < fabs(d33)) { d_max = fabs(d33); }
+      if (d_max < fabs(d12)) { d_max = fabs(d12); }
+      if (d_max < fabs(d13)) { d_max = fabs(d13); }
+      if (d_max < fabs(d23)) { d_max = fabs(d23); }
+
+      mfem::kernels::internal::GetScalingFactor(d_max, mult);
+   }
+
+   d11 /= mult;  d22 /= mult;  d33 /= mult;
+   d12 /= mult;  d13 /= mult;  d23 /= mult;
+
+   double aa = (d11 + d22 + d33)/3;  // aa = tr(A)/3
+   double c1 = d11 - aa;
+   double c2 = d22 - aa;
+   double c3 = d33 - aa;
+
+   double Q, R;
+
+   Q = (2*(d12*d12 + d13*d13 + d23*d23) + c1*c1 + c2*c2 + c3*c3)/6;
+   R = (c1*(d23*d23 - c2*c3)+ d12*(d12*c3 - 2*d13*d23) + d13*d13*c2)/2;
+
+   if (Q <= 0.)
+   {
+      lambda[0] = lambda[1] = lambda[2] = aa;
+      vec0[0] = 1.; vec0[1] = 0.; vec0[2] = 0.;
+   }
+   else
+   {
+      double sqrtQ = sqrt(Q);
+      double sqrtQ3 = Q*sqrtQ;
+      // double sqrtQ3 = sqrtQ*sqrtQ*sqrtQ;
+      // double sqrtQ3 = pow(Q, 1.5);
+      double r;
+      if (fabs(R) >= sqrtQ3)
+      {
+         if (R < 0.)
+         {
+            // R = -1.;
+            r = 2*sqrtQ;
+         }
+         else
+         {
+            // R = 1.;
+            r = -2*sqrtQ;
+         }
+      }
+      else
+      {
+         R = R/sqrtQ3;
+
+         if (R < 0.)
+         {
+            r = -2*sqrtQ*cos((acos(R) + 2.0*M_PI)/3); // max
+         }
+         else
+         {
+            r = -2*sqrtQ*cos(acos(R)/3); // min
+         }
+      }
+
+      aa += r;
+      c1 = d11 - aa;
+      c2 = d22 - aa;
+      c3 = d33 - aa;
+
+      // Type of Householder reflections: z --> mu ek, where k is the index
+      // of the entry in z with:
+      // mode == 0: smallest absolute value --> angle closest to pi/2
+      // mode == 1: largest absolute value --> angle farthest from pi/2
+      // Observations:
+      // mode == 0 produces better eigenvectors, less accurate eigenvalues?
+      // mode == 1 produces better eigenvalues, less accurate eigenvectors?
+      const int mode = 0;
+
+      // Find a unit vector z = (z1,z2,z3) in the "near"-kernel of
+      //  |  c1  d12  d13 |
+      //  | d12   c2  d23 | = A - aa*I
+      //  | d13  d23   c3 |
+      // This vector is also an eigenvector for A corresponding to aa.
+      // The vector z overwrites (c1,c2,c3).
+      switch (mfem::kernels::internal::KernelVector3S(mode, d12, d13, d23, c1, c2, c3))
+      {
+         case 3:
+            // 'aa' is a triple eigenvalue
+            lambda[0] = lambda[1] = lambda[2] = aa;
+            vec0[0] = 1.; vec0[1] = 0.; vec0[2] = 0.;
+            goto done_3d_min;
+
+         case 2:
+         // ok, continue with the returned vector orthogonal to the kernel
+         case 1:
+            // ok, continue with the returned vector in the "near"-kernel
+            ;
+      }
+
+      // Using the eigenvector c=(c1,c2,c3) transform A into
+      //                   | d11   0   0 |
+      // A <-- Q P A P Q = |  0  d22 d23 |
+      //                   |  0  d23 d33 |
+      double v1, v2, v3, g;
+      int k = mfem::kernels::internal::Reduce3S(mode, d11, d22, d33, d12, d13, d23,
+                                 c1, c2, c3, v1, v2, v3, g);
+      // Q = I - 2 v v^t
+      // P - permutation matrix switching entries 1 and k
+
+      // find the eigenvalues and eigenvectors for
+      // | d22 d23 |
+      // | d23 d33 |
+      double c, s;
+      mfem::kernels::internal::Eigensystem2S(d23, d22, d33, c, s);
+      // d22 <-> P Q (0, c, -s), d33 <-> P Q (0, s, c)
+
+      int slot0; // which of vec_1 / vec_2 / vec_3 is stored in vec[0..2]
+      if (d11 <= d22)
+      {
+         if (d22 <= d33)
+         {
+            lambda[0] = d11;  slot0 = 1;
+            lambda[1] = d22;
+            lambda[2] = d33;
+         }
+         else if (d11 <= d33)
+         {
+            lambda[0] = d11;  slot0 = 1;
+            lambda[1] = d33;
+            lambda[2] = d22;
+         }
+         else
+         {
+            lambda[0] = d33;  slot0 = 3;
+            lambda[1] = d11;
+            lambda[2] = d22;
+         }
+      }
+      else
+      {
+         if (d11 <= d33)
+         {
+            lambda[0] = d22;  slot0 = 2;
+            lambda[1] = d11;
+            lambda[2] = d33;
+         }
+         else if (d22 <= d33)
+         {
+            lambda[0] = d22;  slot0 = 2;
+            lambda[1] = d33;
+            lambda[2] = d11;
+         }
+         else
+         {
+            lambda[0] = d33;  slot0 = 3;
+            lambda[1] = d22;
+            lambda[2] = d11;
+         }
+      }
+
+      double vec_1[3], vec_2[3], vec_3[3];
+      vec_1[0] = c1;
+      vec_1[1] = c2;
+      vec_1[2] = c3;
+      d22 = g*(v2*c - v3*s);
+      d33 = g*(v2*s + v3*c);
+      vec_2[0] =    - v1*d22;  vec_3[0] =   - v1*d33;
+      vec_2[1] =  c - v2*d22;  vec_3[1] = s - v2*d33;
+      vec_2[2] = -s - v3*d22;  vec_3[2] = c - v3*d33;
+      switch (k)
+      {
+         case 2:
+            mfem::kernels::internal::Swap(vec_2[0], vec_2[1]);
+            mfem::kernels::internal::Swap(vec_3[0], vec_3[1]);
+            break;
+
+         case 3:
+            mfem::kernels::internal::Swap(vec_2[0], vec_2[2]);
+            mfem::kernels::internal::Swap(vec_3[0], vec_3[2]);
+      }
+      for (int j = 0; j < 3; j++)
+      {
+         vec0[j] = (slot0 == 1) ? vec_1[j] : ((slot0 == 2) ? vec_2[j] : vec_3[j]);
+      }
+   }
+
+done_3d_min:
+   lambda0 = lambda[0] * mult;
+}
+
 template<int DIM> MFEM_HOST_DEVICE static inline
 void QUpdateBody(const int NE, const int e,
                  const int NQ, const int q,
@@ -1110,7 +1316,15 @@ void QUpdateBody(const int NE, const int e,
       }
       else
       {
-         kernels::CalcEigenvalues<DIM>(sgrad_v, eig_val_data, eig_vec_data);
+         // Only the smallest eigenvalue and its eigenvector are used below.
+         if (DIM == 3)
+         {
+            CalcEigenvalues3Min(sgrad_v, eig_val_data[0], eig_vec_data);
+         }
+         else
+         {
+            kernels::CalcEigenvalues<DIM>(sgrad_v, eig_val_data, eig_vec_data);
+         }
       }
       for (int k=0; k<DIM; k++) { compr_dir[k] = eig_vec_data[k]; }
       // Computes the initial->physical transformation Jacobian.
